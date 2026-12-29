@@ -765,6 +765,9 @@ impl WgpuContext {
         if caps.alpha_modes.is_empty() {
             anyhow::bail!("no compatible alpha modes");
         }
+        if presents_nothing(&adapter.get_info(), &caps.alpha_modes) {
+            anyhow::bail!("Mesa's software Vulkan before 24.0.2 draws nothing into this window");
+        }
 
         let (device, queue, dual_source_blending, color_atlas_texture_format) =
             Self::create_device(adapter).await?;
@@ -874,6 +877,33 @@ fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
     )
 }
 
+/// Whether `info` is a Mesa software Vulkan driver that cannot draw into a window with
+/// these `alpha_modes`, although configuring the surface succeeds.
+///
+/// Without DRI3 the driver sends its frames to an X11 server with `PutImage`, and before
+/// Mesa 24.0.2 it always gave them a depth of 24. The server rejects such an image for a
+/// window with a depth of 32, so the window stays black or transparent. The driver
+/// reports no opaque alpha mode for exactly those windows, and reports one on Wayland.
+///
+/// Fixed by <https://gitlab.freedesktop.org/mesa/mesa/-/commit/1e849b12>.
+#[cfg(not(target_family = "wasm"))]
+fn presents_nothing(info: &wgpu::AdapterInfo, alpha_modes: &[wgpu::CompositeAlphaMode]) -> bool {
+    info.backend == wgpu::Backend::Vulkan
+        && info.driver == "llvmpipe"
+        && !alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque)
+        && mesa_version(&info.driver_info).is_some_and(|version| version < [24, 0, 2])
+}
+
+/// Reads the version out of a driver description such as `Mesa 23.2.1-1ubuntu3.1 (LLVM 15.0.7)`.
+#[cfg(not(target_family = "wasm"))]
+fn mesa_version(driver_info: &str) -> Option<[u32; 3]> {
+    let version = driver_info.strip_prefix("Mesa ")?;
+    let end = version.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let mut parts = version[..end.unwrap_or(version.len())].split('.');
+    let mut part = || parts.next()?.parse().ok();
+    Some([part()?, part()?, part()?])
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     let mut id = id.trim();
@@ -912,7 +942,7 @@ fn vulkan_choice_is_final(
 mod tests {
     use super::{
         CompositorGpuHint, DeviceErrorState, WgpuContext, gl_supports_instance_buffers,
-        parse_pci_id, vulkan_choice_is_final,
+        mesa_version, parse_pci_id, presents_nothing, vulkan_choice_is_final,
     };
     use crate::WgpuSurfaceConfig;
     use gpui::{DevicePixels, size};
@@ -927,6 +957,44 @@ mod tests {
         assert!(gl_supports_instance_buffers(
             storage | Flags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
         ));
+    }
+
+    #[test]
+    fn old_software_vulkan_is_rejected_only_for_windows_it_cannot_draw_into() {
+        use wgpu::CompositeAlphaMode::{Inherit, Opaque, PreMultiplied};
+        let adapter = |backend, driver: &str, driver_info: &str| wgpu::AdapterInfo {
+            backend,
+            driver: driver.into(),
+            driver_info: driver_info.into(),
+            ..adapter_info(wgpu::DeviceType::Cpu, 0x10005, 0)
+        };
+        let x11_depth_32 = [Inherit, PreMultiplied];
+        let ubuntu_22_04 = "Mesa 23.2.1-1ubuntu3.1~22.04.4 (LLVM 15.0.7)";
+        let old = adapter(wgpu::Backend::Vulkan, "llvmpipe", ubuntu_22_04);
+
+        assert!(presents_nothing(&old, &x11_depth_32));
+        assert!(!presents_nothing(&old, &[Inherit, Opaque]));
+        assert!(!presents_nothing(&old, &[Opaque, PreMultiplied]));
+
+        let fixed = adapter(
+            wgpu::Backend::Vulkan,
+            "llvmpipe",
+            "Mesa 24.0.2 (LLVM 17.0.6)",
+        );
+        assert!(!presents_nothing(&fixed, &x11_depth_32));
+        let gpu = adapter(wgpu::Backend::Vulkan, "radv", ubuntu_22_04);
+        assert!(!presents_nothing(&gpu, &x11_depth_32));
+        let gl = adapter(wgpu::Backend::Gl, "llvmpipe", ubuntu_22_04);
+        assert!(!presents_nothing(&gl, &x11_depth_32));
+    }
+
+    #[test]
+    fn mesa_versions_are_read_from_the_driver_info() {
+        assert_eq!(mesa_version("Mesa 22.3.6 (LLVM 15.0.6)"), Some([22, 3, 6]));
+        assert_eq!(mesa_version("Mesa 24.0.2"), Some([24, 0, 2]));
+        assert_eq!(mesa_version("Mesa 24.0.0-rc2 (git-1234)"), Some([24, 0, 0]));
+        assert_eq!(mesa_version("550.54.14"), None);
+        assert_eq!(mesa_version("Mesa"), None);
     }
 
     #[test]
